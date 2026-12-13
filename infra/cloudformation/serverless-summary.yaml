@@ -1,0 +1,130 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: SmartSpend Scheduled Monthly Summary Lambda, EventBridge Rule, and Optional API Gateway
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: production
+  NetworkStackName:
+    Type: String
+    Default: smartspend-network
+  LambdaCodeS3Bucket:
+    Type: String
+    Description: S3 bucket containing zipped backend Lambda deployment package
+  LambdaCodeS3Key:
+    Type: String
+    Default: lambda/smartspend-summary.zip
+  DatabaseSecretArn:
+    Type: String
+  SnsTopicArn:
+    Type: String
+
+Resources:
+  SummaryLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: SummaryLambdaPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DatabaseSecretArn
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref SnsTopicArn
+
+  MonthlySummaryFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub smartspend-${EnvironmentName}-monthly-summary
+      Runtime: python3.12
+      Handler: app.lambda_handlers.monthly_summary.handler
+      Role: !GetAtt SummaryLambdaRole.Arn
+      Timeout: 60
+      MemorySize: 256
+      Code:
+        S3Bucket: !Ref LambdaCodeS3Bucket
+        S3Key: !Ref LambdaCodeS3Key
+      VpcConfig:
+        SubnetIds: !Split
+          - ","
+          - Fn::ImportValue: !Sub ${NetworkStackName}-PrivateSubnets
+        SecurityGroupIds:
+          - Fn::ImportValue: !Sub ${NetworkStackName}-AppSecurityGroupId
+      Environment:
+        Variables:
+          APP_MODE: aws
+          EMAIL_BACKEND: sns
+          SNS_TOPIC_ARN: !Ref SnsTopicArn
+
+  MonthlyScheduleRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub smartspend-${EnvironmentName}-monthly-summary-schedule
+      Description: Triggers monthly financial summary and recurring rule processing on 1st of month
+      ScheduleExpression: cron(0 3 1 * ? *)
+      State: ENABLED
+      Targets:
+        - Id: MonthlySummaryLambdaTarget
+          Arn: !GetAtt MonthlySummaryFunction.Arn
+
+  EventBridgeInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref MonthlySummaryFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt MonthlyScheduleRule.Arn
+
+  SummaryHttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub smartspend-${EnvironmentName}-summary-api
+      ProtocolType: HTTP
+
+  SummaryIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref SummaryHttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt MonthlySummaryFunction.Arn
+      PayloadFormatVersion: "2.0"
+
+  SummaryRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref SummaryHttpApi
+      RouteKey: GET /summary
+      Target: !Sub integrations/${SummaryIntegration}
+
+  SummaryStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref SummaryHttpApi
+      StageName: $default
+      AutoDeploy: true
+
+  ApiGwInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref MonthlySummaryFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${SummaryHttpApi}/*/*
+
+Outputs:
+  SummaryFunctionArn:
+    Value: !GetAtt MonthlySummaryFunction.Arn
+  SummaryApiEndpoint:
+    Value: !GetAtt SummaryHttpApi.ApiEndpoint

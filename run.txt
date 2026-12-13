@@ -1,0 +1,7 @@
+cd v:\Projects\ExpenseTrack
+docker compose up --build -d
+
+docker compose exec backend python -m app.db.seed --demo
+
+cd v:\Projects\ExpenseTrack
+docker compose down
